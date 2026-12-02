@@ -1,0 +1,15 @@
+[Unit]
+Description=vnimed - system-wide Vietnamese input (Telex / VNI)
+After=systemd-udevd.service
+ConditionPathExists=/dev/input/by-path/platform-3f804000.i2c-event
+
+[Service]
+ExecStart=/usr/sbin/vnimed
+Restart=on-failure
+RestartSec=1
+# exits 0 on Ctrl+Alt+Backspace (stays off until reboot or systemctl start)
+MemoryMax=8M
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
