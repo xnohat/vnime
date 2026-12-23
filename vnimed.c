@@ -19,6 +19,9 @@
  * like zeroterm. State is kept in /var/lib/vnimed/state and published in
  * /run/vnimed.state.
  *
+ * Programs that read other keyboards themselves (zerodesk) can ask for the same
+ * switches by writing 'z' (Alt+Z) or 'k' (Alt+K) to /run/vnimed.ctl.
+ *
  *   vnimed [-d /dev/input/by-path/platform-3f804000.i2c-event]
  *   vnimed --stdio     test mode: input_event structs in on stdin; out on stdout
  *                      everything an app would see (real keys while released)
@@ -203,6 +206,25 @@ static void publish(void)
     flash_until = ime_on ? 0 : now_ms() + 1500;
 }
 
+static void toggle(int method)     /* 0: on/off, 1: Telex <-> VNI, turning it on */
+{
+    vn_reset(&ime);
+    if (method) { ime.method = ime.method == VN_VNI ? VN_TELEX : VN_VNI; ime_on = 1; }
+    else ime_on = !ime_on;
+    publish();
+}
+
+/* requests from the group that may read keyboards anyway */
+static int ctl_open(void)
+{
+    struct stat st;
+    unlink(VNK_CTL_FILE);
+    if (mkfifo(VNK_CTL_FILE, 0660) < 0) { perror(VNK_CTL_FILE); return -1; }
+    if (stat("/dev/input/event0", &st) == 0 && chown(VNK_CTL_FILE, 0, st.st_gid) < 0) perror(VNK_CTL_FILE);
+    chmod(VNK_CTL_FILE, 0660);
+    return open(VNK_CTL_FILE, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+}
+
 static void load(void)
 {
     char s[16] = "";
@@ -283,11 +305,8 @@ static void on_key(int code, int value)
         return;
     }
     if (alt && !ctrl && value == 1 && (code == KEY_Z || code == KEY_K)) {
-        vn_reset(&ime);
-        if (code == KEY_K) { ime.method = ime.method == VN_VNI ? VN_TELEX : VN_VNI; ime_on = 1; }
-        else ime_on = !ime_on;
         swallow[code] = 1;
-        publish();
+        toggle(code == KEY_K);
         return;
     }
     unsigned ch = key_char(code, shift);
@@ -351,7 +370,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--state") && i + 1 < argc) save_file = argv[++i];
         else { fprintf(stderr, "usage: vnimed [-d DEVICE] [--stdio] [--state FILE]\n"); return 2; }
     }
-    int src = 0;
+    int src = 0, ctl = -1;
     if (stdio_mode) {
         out_fd = 1;
         load();
@@ -369,16 +388,24 @@ int main(int argc, char **argv)
         sigaction(SIGTERM, &sa, NULL);
         sigaction(SIGINT, &sa, NULL);
         publish();
+        ctl = ctl_open();
     }
     src_fd = src;
     sync_grab();
     struct input_event ev[32];
     while (!quit) {
         if (!stdio_mode) {
-            struct pollfd p = { src, POLLIN, 0 };
+            struct pollfd p[2] = {{ src, POLLIN, 0 }, { ctl, POLLIN, 0 }};
             int busy = fbm && (ime_on || pshown || flash_until > now_ms());
             pill_tick();
-            if (poll(&p, 1, busy ? 250 : -1) == 0) continue;
+            if (poll(p, 2, busy ? 250 : -1) <= 0) continue;
+            if (p[1].revents & POLLIN) {
+                char c[16];
+                ssize_t n = read(ctl, c, sizeof c);
+                for (ssize_t i = 0; i < n; i++) if (c[i] == 'z' || c[i] == 'k') toggle(c[i] == 'k');
+                sync_grab();
+            }
+            if (!p[0].revents) continue;
         }
         ssize_t r = read(src, ev, sizeof ev);
         if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
@@ -400,6 +427,7 @@ int main(int argc, char **argv)
         ioctl(src, EVIOCGRAB, 0);
         ioctl(out_fd, UI_DEV_DESTROY);
         unlink(state_file);
+        unlink(VNK_CTL_FILE);
     }
     return 0;
 }
